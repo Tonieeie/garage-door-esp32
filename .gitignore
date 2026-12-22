@@ -1,0 +1,15 @@
+# 密码
+secrets.yaml
+.env
+.env.*
+
+# ESPHome 编译产物
+.esphome/
+__pycache__/
+
+# 个人资料：家里的尺寸、图纸和购物记录，只留在本地
+/drawings/
+/measurements.md
+/order-record.md
+/shopping-list.md
+/buying-guide.md

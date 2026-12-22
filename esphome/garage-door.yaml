@@ -1,0 +1,233 @@
+# 车库门控制器（ESPHome）
+# 板子：优信电子 ESP32-S3-N8R2（YD-ESP32-S3，44 针）+ 绿色螺丝端子分线板
+# 接线和到货后的测试步骤见 README.md
+
+substitutions:
+  # 第一阶段只装开门机、还没装电磁锁时，把这里改成 "false"
+  use_locks: "true"
+  # 手机能不能关门。人不在现场看不到门口，所以默认不允许；手机可以开门和停止
+  phone_can_close: "false"
+  # 门走完全程最长几毫秒。到货后量一次，改成实测时间 + 3000
+  travel_timeout_ms: "25000"
+
+  # ---- 引脚（都在板子同一侧）----
+  pin_opener: GPIO4        # 继电器 1：开门机墙壁按钮
+  pin_lock_left: GPIO5     # 继电器 2：左锁
+  pin_lock_right: GPIO6    # 继电器 3：右锁
+  pin_spare: GPIO7         # 继电器 4：空着
+  pin_remote_a: GPIO15     # 遥控 A：开门
+  pin_remote_b: GPIO16     # 遥控 B：关门
+  pin_remote_c: GPIO17     # 遥控 C：停止
+  pin_remote_d: GPIO18     # 遥控 D：单步
+  pin_closed: GPIO9        # "全关"门磁
+  pin_open: GPIO10         # "全开"门磁
+
+esphome:
+  name: garage-door
+  friendly_name: 车库门
+  # API.md 是按这个版本写的，旧版的接口格式不一样
+  min_version: "2026.12.2"
+  includes:
+    - garage_door_logic.h
+  on_boot:
+    priority: 600
+    then:
+      - lambda: |-
+          garage::door.cfg.use_locks = ${use_locks};
+          garage::door.cfg.travel_timeout_ms = ${travel_timeout_ms};
+
+esp32:
+  variant: esp32s3
+  flash_size: 8MB
+  framework:
+    type: esp-idf
+
+logger:
+  hardware_uart: UART0
+
+# 加密接口：看日志、以后想接 Home Assistant 时用
+api:
+  encryption:
+    key: !secret api_key
+  # 服务器关机时不要自动重启，不然门动到一半会丢状态
+  reboot_timeout: 0s
+
+ota:
+  - platform: esphome
+    encryption:
+      key: !secret api_key
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  reboot_timeout: 0s
+  ap:
+    ssid: "Garage-Setup"
+    password: !secret fallback_password
+
+captive_portal:
+
+# 给 dashboard 用的接口，用法见 API.md。密码是明文传的，只能在家里内网用
+web_server:
+  port: 80
+  version: 3
+  local: true          # 页面不从外网加载脚本
+  log: false
+  ota: false           # 不允许从网页上传固件
+  auth:
+    type: basic        # 写死，以后 ESPHome 改默认值时 dashboard 不会突然连不上
+    username: !secret web_username
+    password: !secret web_password
+
+# ---- 输出：继电器板要跳到"高电平触发" ----
+# 故意用 output，不用 switch。switch 会出现在网络接口里，
+# 有密码的人就能绕过 garage_door_logic.h 直接控制继电器，比如让锁一直通电烧掉
+output:
+  - platform: gpio
+    id: relay_opener
+    pin: ${pin_opener}
+  - platform: gpio
+    id: relay_lock_left
+    pin: ${pin_lock_left}
+  - platform: gpio
+    id: relay_lock_right
+    pin: ${pin_lock_right}
+  - platform: gpio
+    id: relay_spare
+    pin: ${pin_spare}
+
+# ---- 输入：都是干接点，一头接引脚，一头接 GND ----
+binary_sensor:
+  - platform: gpio
+    id: remote_a
+    internal: true
+    pin: { number: "${pin_remote_a}", mode: INPUT_PULLUP, inverted: true }
+    filters: [ delayed_on: 50ms, delayed_off: 50ms ]
+    on_press:
+      - lambda: garage::door.open(millis());
+  - platform: gpio
+    id: remote_b
+    internal: true
+    pin: { number: "${pin_remote_b}", mode: INPUT_PULLUP, inverted: true }
+    filters: [ delayed_on: 50ms, delayed_off: 50ms ]
+    on_press:
+      - lambda: garage::door.close(millis());
+  - platform: gpio
+    id: remote_c
+    internal: true
+    pin: { number: "${pin_remote_c}", mode: INPUT_PULLUP, inverted: true }
+    filters: [ delayed_on: 20ms, delayed_off: 50ms ]
+    on_press:
+      - lambda: garage::door.stop(millis());
+  - platform: gpio
+    id: remote_d
+    internal: true
+    pin: { number: "${pin_remote_d}", mode: INPUT_PULLUP, inverted: true }
+    filters: [ delayed_on: 50ms, delayed_off: 50ms ]
+    on_press:
+      - lambda: garage::door.step(millis());
+
+  # MC-56 常闭型：磁铁靠近 = 导通 = ON；线断了 = OFF = 当作"不在位"
+  - platform: gpio
+    id: sensor_closed
+    name: "closed_sensor"
+    pin: { number: "${pin_closed}", mode: INPUT_PULLUP, inverted: true }
+    filters: [ delayed_on_off: 100ms ]
+    entity_category: diagnostic
+  - platform: gpio
+    id: sensor_open
+    name: "open_sensor"
+    pin: { number: "${pin_open}", mode: INPUT_PULLUP, inverted: true }
+    filters: [ delayed_on_off: 100ms ]
+    entity_category: diagnostic
+
+interval:
+  - interval: 20ms
+    then:
+      - lambda: |-
+          // 等门磁读到第一个稳定值再开始，免得刚通电时误判门的位置
+          if (!id(sensor_closed).has_state() || !id(sensor_open).has_state()) return;
+          auto &d = garage::door;
+          d.tick(millis(), id(sensor_closed).state, id(sensor_open).state);
+          id(relay_lock_left).set_state(d.lock_output());
+          id(relay_lock_right).set_state(d.lock_output());
+          id(relay_opener).set_state(d.opener_output());
+
+cover:
+  - platform: template
+    id: garage_cover
+    name: "door"
+    device_class: garage
+    assumed_state: true
+    lambda: |-
+      using garage::Phase;
+      auto &d = garage::door;
+      auto op = d.phase() == Phase::OPENING   ? cover::COVER_OPERATION_OPENING
+                : d.phase() == Phase::CLOSING ? cover::COVER_OPERATION_CLOSING
+                                              : cover::COVER_OPERATION_IDLE;
+      if (id(garage_cover).current_operation != op) {
+        id(garage_cover).current_operation = op;
+        id(garage_cover).publish_state();
+      }
+      return d.at_closed() ? cover::COVER_CLOSED : cover::COVER_OPEN;
+    open_action:
+      - lambda: garage::door.open(millis());
+    stop_action:
+      - lambda: garage::door.stop(millis());
+    close_action:
+      - if:
+          condition:
+            lambda: return ${phone_can_close};
+          then:
+            - lambda: garage::door.close(millis());
+          else:
+            - lambda: garage::door.refuse_remote_close();
+
+# *_code 给程序判断，*_text 给人看（中文）
+text_sensor:
+  - platform: template
+    name: "status"
+    icon: mdi:garage
+    update_interval: 250ms
+    lambda: |-
+      static std::string last;
+      std::string s = garage::door.status_code();
+      if (s == last) return {};
+      last = s;
+      return s;
+  - platform: template
+    name: "status_text"
+    icon: mdi:garage
+    update_interval: 250ms
+    lambda: |-
+      static std::string last;
+      std::string s = garage::door.status_text();
+      if (s == last) return {};
+      last = s;
+      return s;
+  - platform: template
+    name: "event"
+    icon: mdi:information-outline
+    update_interval: 250ms
+    lambda: |-
+      static std::string last;
+      std::string s = garage::door.event_code();
+      if (s == last) return {};
+      last = s;
+      return s;
+  - platform: template
+    name: "event_text"
+    icon: mdi:information-outline
+    update_interval: 250ms
+    lambda: |-
+      static std::string last;
+      std::string s = garage::door.event_text();
+      if (s == last) return {};
+      last = s;
+      return s;
+
+sensor:
+  - platform: wifi_signal
+    name: "wifi_signal"
+    update_interval: 60s
+    entity_category: diagnostic
